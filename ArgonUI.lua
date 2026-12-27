@@ -779,6 +779,7 @@ function Window:SetVisible(visible)
     visible=visible==true
     if self.Visible==visible and self.Root.Visible==visible then return end
     self.Visible=visible
+    UIS.MouseIconEnabled=visible
     self.Reopen.Visible=not visible
     self:_updateBlur()
     self.VisibleToken=(self.VisibleToken or 0)+1
@@ -1055,6 +1056,7 @@ function Window:_teardown()
     if self.BlurEffect then pcall(function() self.BlurEffect:Destroy() end);self.BlurEffect=nil end
     if self.SavePending then self:SaveConfig() end
     self.Destroyed=true
+    UIS.MouseIconEnabled=false
     if self.Transition then self.Transition:Cancel() end
     for _,c in ipairs(self.Connections) do c:Disconnect() end
     for _,callback in ipairs(self.DestroyCallbacks) do self:_call(callback) end
@@ -1282,7 +1284,10 @@ function Section:CreateToggle(options)
     -- escolhida liga/desliga o proprio toggle (nao chama OnPress a parte).
     -- Flag="X" + Keybind faz a tecla persistir salva como "X_Key".
     if hasKey then
+        -- ZIndex acima do "hit" (3) que cobre a linha inteira pro switch --
+        -- sem isso o clique no botao de rebind caia no hit e so dava toggle.
         local kb=button(row,"",UDim2.fromOffset(60,22));kb.Position=UDim2.new(1,-104,0,6);round(kb,7)
+        kb.ZIndex=4
         kb.TextSize=12;kb.Font=F.bold
         w:_hover(kb,C.row,C.hover)
         local glow=w:_hoverGlow(kb)
@@ -2437,6 +2442,16 @@ function Library:CreateWindow(options)
         w.Visible=false;w.Root.Visible=false;w.Reopen.Visible=true
     end
     w:_applyStreamer();w:_applyTooltips();w:_updateBlur()
+    -- muitos jogos (camera 1a/3a pessoa) escondem o cursor do mouse o tempo
+    -- todo; sem isso da pra "clicar as cegas" na UI. Forca visivel enquanto a
+    -- janela estiver aberta e reforca via Heartbeat -- GetPropertyChangedSignal
+    -- nem sempre dispara pra escritas feitas pelo proprio script do executor,
+    -- entao o loop e o jeito confiavel de nao deixar o jogo esconder de volta.
+    UIS.MouseIconEnabled=w.Visible
+    w:_connect(RunService.Heartbeat,function()
+        if w.Destroyed then return end
+        if w.Visible and not UIS.MouseIconEnabled then UIS.MouseIconEnabled=true end
+    end)
     return w
 end
 -- KEY SYSTEM ------------------------------------------------------------------
