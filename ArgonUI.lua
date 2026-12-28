@@ -497,6 +497,27 @@ local function textWidth(value,size,fontFace,limit)
     local ok,bounds=pcall(function() return TextService:GetTextSize(value,size,fontFace,Vector2.new(limit or 1000,1000)) end)
     return ok and bounds or Vector2.new(#value*size*0.5,size)
 end
+-- registra qual tecla cada CreateKeybind/CreateToggle(Keybind=) esta usando e
+-- avisa (sem bloquear) se duas delas ficarem na mesma tecla -- senao as duas
+-- disparam juntas sem o usuario entender por que.
+function Window:_trackKeybind(control,label,value)
+    self.KeybindRegistry=self.KeybindRegistry or {}
+    for key,holders in pairs(self.KeybindRegistry) do
+        for i=#holders,1,-1 do
+            if holders[i].control==control then table.remove(holders,i) end
+        end
+        if #holders==0 then self.KeybindRegistry[key]=nil end
+    end
+    local bucket=self.KeybindRegistry[value]
+    if not bucket then bucket={};self.KeybindRegistry[value]=bucket end
+    local hadOthers=#bucket>0
+    table.insert(bucket,{control=control,label=label})
+    if hadOthers then
+        local names={}
+        for _,h in ipairs(bucket) do table.insert(names,h.label) end
+        self:Notify({Title="Keybind conflict",Content=table.concat(names," + ").." are all on "..value.Name.." -- pressing it fires every one of them.",Type="Warning"})
+    end
+end
 function Window:_connect(signal,callback)
     local c=signal:Connect(callback)
     table.insert(self.Connections,c)
@@ -1266,7 +1287,9 @@ function Section:CreateToggle(options)
     local w=self.Window
     local hasKey=options.Keybind~=nil
     local row,title=self:_row(options.Name or "Toggle")
-    title.Size=hasKey and UDim2.new(1,-114,1,0) or UDim2.new(1,-50,1,0)
+    -- 132 = 38 (switch) + 78 (botao de rebind, largo o suficiente pra nomes
+    -- longos tipo "RightControl"/"RightShift") + 16 de respiro/gaps
+    title.Size=hasKey and UDim2.new(1,-132,1,0) or UDim2.new(1,-50,1,0)
     local switch=frame(row,UDim2.fromOffset(38,22),C.track);switch.Position=UDim2.new(1,-38,0,6);round(switch,"full")
     local fill=frame(switch,UDim2.fromScale(1,1),C.white);fill.BackgroundTransparency=1;round(fill,"full");accentFill(fill,0)
     local knob=frame(switch,UDim2.fromOffset(16,16),C.dim);knob.Position=UDim2.fromOffset(3,3);round(knob,"full")
@@ -1286,9 +1309,14 @@ function Section:CreateToggle(options)
     if hasKey then
         -- ZIndex acima do "hit" (3) que cobre a linha inteira pro switch --
         -- sem isso o clique no botao de rebind caia no hit e so dava toggle.
-        local kb=button(row,"",UDim2.fromOffset(60,22));kb.Position=UDim2.new(1,-104,0,6);round(kb,7)
+        -- 78px (nao 60) pra caber nomes longos tipo "RightControl" sem cortar;
+        -- TextScaled+constraint abaixo e so uma rede de seguranca pro usuario
+        -- conseguir rebindar pra uma tecla com nome ainda mais longo.
+        local kb=button(row,"",UDim2.fromOffset(78,22));kb.Position=UDim2.new(1,-122,0,6);round(kb,7)
         kb.ZIndex=4
-        kb.TextSize=12;kb.Font=F.bold
+        kb.TextSize=12;kb.Font=F.bold;kb.TextScaled=true
+        new("UITextSizeConstraint",{MaxTextSize=12,MinTextSize=8},kb)
+        pad(kb,6,6,2,2)
         w:_hover(kb,C.row,C.hover)
         local glow=w:_hoverGlow(kb)
         local function validKey(v)
@@ -1298,15 +1326,23 @@ function Section:CreateToggle(options)
         end
         local initialKey=validKey(options.Keybind) or Enum.KeyCode.RightShift
         local keyFlag=options.Flag~=nil and (tostring(options.Flag).."_Key") or nil
-        local kc=control(self,{Flag=keyFlag},row,initialKey,function(v)
+        local kc -- forward-declarado, mas isso sozinho nao basta: o 1o paint()
+                  -- roda DENTRO de control(), antes de "kc=control(...)" ter
+                  -- terminado de atribuir, entao "kc" ainda e nil nesse instante
+                  -- (pra qualquer toggle) -- dois com control=nil colidiam e se
+                  -- apagavam no registro. Por isso o "if kc then" abaixo, e o
+                  -- registro inicial e refeito explicitamente depois de criado.
+        kc=control(self,{Flag=keyFlag},row,initialKey,function(v)
             kb.Text=v.Name;kb.TextColor3=C.text2
             glow.Transparency=kb:GetAttribute("Hovered") and 0.62 or 1
+            if kc then w:_trackKeybind(kc,options.Name or "Toggle",v) end
         end,function(v)
             local k=validKey(v)
             if not k then warn("[ArgonHub] Invalid key: "..tostring(v)) end
             return k
         end)
         kc.Button=kb
+        w:_trackKeybind(kc,options.Name or "Toggle",kc.Value)
         kb.Activated:Connect(function()
             w:_click()
             local old=w.CaptureKey
@@ -1316,7 +1352,7 @@ function Section:CreateToggle(options)
         end)
         w:_connect(UIS.InputBegan,function(input)
             if input.UserInputType~=Enum.UserInputType.Keyboard then return end
-            if w.Destroyed or w.CaptureKey or input==w.LastCaptureInput or UIS:GetFocusedTextBox() then return end
+            if w.Destroyed or w.CaptureKey or w.SuppressKeybindFire or UIS:GetFocusedTextBox() then return end
             if input.KeyCode==kc.Value then w:_click();c:Set(not c.Value) end
         end)
         c.KeybindControl=kc
@@ -1571,7 +1607,9 @@ function Section:CreateKeybind(options)
     title.Size=UDim2.new(1,-100,1,0)
     w:_attachTip(row,options.Tooltip,title)
     local b=button(row,"",UDim2.fromOffset(88,26));b.Position=UDim2.new(1,-88,0,4)
-    b.TextSize=12;b.Font=F.bold;round(b,7)
+    b.TextSize=12;b.Font=F.bold;b.TextScaled=true;round(b,7)
+    new("UITextSizeConstraint",{MaxTextSize=12,MinTextSize=8},b)
+    pad(b,6,6,2,2)
     w:_hover(b,C.row,C.hover)
     local glow=w:_hoverGlow(b)
     local function valid(v)
@@ -1584,15 +1622,21 @@ function Section:CreateKeybind(options)
         warn("[ArgonHub] Invalid keybind: "..tostring(options.CurrentKeybind))
         initial=Enum.KeyCode.RightShift
     end
-    local c=control(self,options,row,initial,function(v)
+    local c -- forward-declarado, mas o 1o paint() roda DENTRO de control(),
+             -- antes de "c=control(...)" terminar de atribuir, entao "c" ainda
+             -- e nil nesse instante -- por isso o "if c then" e o registro
+             -- explicito logo abaixo (mesma causa raiz do CreateToggle)
+    c=control(self,options,row,initial,function(v)
         b.Text=v.Name;b.TextColor3=C.text2
         glow.Transparency=b:GetAttribute("Hovered") and 0.62 or 1
+        if c then w:_trackKeybind(c,options.Name or "Keybind",v) end
     end,function(v)
         local k=valid(v)
         if not k then warn("[ArgonHub] Invalid key: "..tostring(v)) end
         return k
     end)
     c.Button=b
+    w:_trackKeybind(c,options.Name or "Keybind",c.Value)
     b.Activated:Connect(function()
         w:_click()
         local old=w.CaptureKey
@@ -1603,7 +1647,7 @@ function Section:CreateKeybind(options)
     if type(options.OnPress)=="function" then
         w:_connect(UIS.InputBegan,function(input)
             if input.UserInputType~=Enum.UserInputType.Keyboard then return end
-            if w.Destroyed or w.CaptureKey or input==w.LastCaptureInput or UIS:GetFocusedTextBox() then return end
+            if w.Destroyed or w.CaptureKey or w.SuppressKeybindFire or UIS:GetFocusedTextBox() then return end
             if input.KeyCode==c.Value then w:_call(options.OnPress,c.Value) end
         end)
     end
@@ -2232,7 +2276,14 @@ function Library:CreateWindow(options)
             local c=w.CaptureKey
             if input.KeyCode==Enum.KeyCode.Unknown then return end
             w.CaptureKey=nil
-            w.LastCaptureInput=input
+            -- Suprime SO este evento (nao o proximo aperto da mesma tecla) nos
+            -- listeners de keybind abaixo. Usar "input==w.LastCaptureInput"
+            -- quebrava de vez: alguns clients reaproveitam o MESMO InputObject
+            -- por tecla (rawequal verdadeiro entre apertos diferentes da mesma
+            -- tecla), entao aquele guard acabava bloqueando pra sempre qualquer
+            -- aperto futuro da tecla que acabou de ser escolhida no rebind.
+            w.SuppressKeybindFire=true
+            task.defer(function() w.SuppressKeybindFire=false end)
             if input.KeyCode==Enum.KeyCode.Escape then c:Set(c.Value,true);w:Notify({Title="Rebind cancelled",Content="Kept "..c.Value.Name..".",Type="Warning"})
             else c:Set(input.KeyCode);w:Notify({Title="Key updated",Content="Now bound to "..input.KeyCode.Name..".",Type="Success"}) end
             return
